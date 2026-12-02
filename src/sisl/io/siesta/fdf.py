@@ -6,10 +6,11 @@ from __future__ import annotations
 import gzip
 import itertools as itools
 import logging
+import re
 import warnings
 from datetime import datetime
 from os.path import isfile
-from typing import Any, Optional
+from typing import Any, Optional, Callable, Literal
 
 import numpy as np
 import scipy as sp
@@ -1626,6 +1627,247 @@ class fdfSileSiesta(SileSiesta):
                 geometry=self.read_geometry(order="^hsx")
             )
         return None
+
+    @staticmethod
+    def _parse_zmatrix(block):
+        """Parse a Zmatrix block into resolved input-space records.
+
+        Parameters
+        ----------
+        block : list of str
+            Block contents, as returned by ``get("Zmatrix")``.
+
+        Returns
+        -------
+        data : dict or None
+            Ordered ``sections`` with atom records and a ``symbols`` table.
+            Coordinate values remain in input units. Symbol records retain
+            their declaration section and any affine relation parameters.
+            Missing flags are ``None``; unreadable flags retain their text.
+            An atomless block warns and returns ``None``.
+
+        Notes
+        -----
+        This does not construct a `Geometry` or validate molecular references.
+        Rows refer to positions in the supplied block, not file line numbers.
+        """
+
+        integer_pattern = re.compile(r"[+-]?[0-9]+")
+        symbol_pattern = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+        def number(token, integer=False, allow_symbol=False):
+            if integer:
+                if not integer_pattern.fullmatch(token):
+                    raise SileError(
+                        f"Zmatrix row {row}: invalid numeric value {token!r}"
+                    )
+                return int(token)
+            try:
+                value = float(token)
+            except ValueError:
+                if allow_symbol and symbol_pattern.fullmatch(token):
+                    return token
+                raise SileError(
+                    f"Zmatrix row {row}: invalid numeric value {token!r}"
+                ) from None
+            if not np.isfinite(value):
+                raise SileError(f"Zmatrix row {row}: nonfinite value {token!r}")
+            return value
+
+        def symbol(token):
+            if not symbol_pattern.fullmatch(token):
+                raise SileError(f"Zmatrix row {row}: invalid symbol {token!r}")
+            return token
+
+        # we are not accepting `fractional` or `scaled` as headers yet
+        section_headers = (
+            "molecule", "cartesian", "constants", "variables", "constraint", "constraints"
+        )
+        sections = []
+        symbols = {}
+        section = None
+        group = None
+        for row, line in enumerate(block, 1):
+            fields = re.split(r"[#!;]", line, maxsplit=1)[0].split()
+            if not fields:
+                continue
+            if len(fields) == 1 and fields[0].lower() in section_headers:
+                section = fields[0].lower()
+                if section == "constraint":
+                    section = "constraints"
+                group = None
+                if section in ("molecule", "cartesian"):
+                    group = {"kind": section, "row": row, "atoms": []}
+                continue
+            if section is None:
+                raise SileError(f"Zmatrix row {row}: expected a section header")
+
+            if section in ("molecule", "cartesian"):
+                if not group["atoms"]:
+                    sections.append(group)
+                group["atoms"].append(
+                    fdfSileSiesta._parse_zmatrix_atoms(fields, number, row, section)
+                )
+                continue
+
+            required = 4 if section == "constraints" else 2
+            if len(fields) != required:
+                raise SileError(f"Zmatrix row {row}: invalid {section} row")
+            name = symbol(fields[0])
+            if name in symbols:
+                raise SileError(f"Zmatrix row {row}: symbol {name!r} is defined more than once")
+            entry = {"section": section, "row": row}
+            if section == "constraints":
+                entry.update(
+                    value=None,
+                    source=symbol(fields[1]),
+                    A=number(fields[2]),
+                    B=number(fields[3]),
+                )
+            else:
+                entry["value"] = number(fields[1])
+            symbols[name] = entry
+
+        fdfSileSiesta._parse_zmatrix_symbols(symbols)
+
+        for group in sections:
+            for atom in group["atoms"]:
+                atom["values"] = tuple(
+                    symbols[value]["value"] if isinstance(value, str) else value
+                    for value in atom["values"]
+                )
+
+        if not sections:
+            warn("Zmatrix block contains no atom records; no Zmatrix result is available.")
+            return None
+
+        return {"sections": sections, "symbols": symbols}
+
+    @staticmethod
+    def _parse_zmatrix_symbols(symbols: dict[Any, Any]):
+        """Resolve constraint values in the symbol table in place.
+
+        Parameters
+        ----------
+        symbols
+            Case-sensitive symbol table built by `_parse_zmatrix`. Constants
+            and variables have a numeric ``value``. Unresolved constraint
+            entries have ``value=None`` and keys ``source``, ``A`` and ``B``
+            that define ``value = A * source_value + B``.
+
+        Returns
+        -------
+        None
+            Resolved values are stored in each entry's ``value`` field.
+            The remaining declaration metadata is preserved.
+
+        Raises
+        ------
+        SileError
+            If a source symbol is undefined, a dependency is circular, or
+            an affine result is nonfinite, including arithmetic overflow.
+
+        Notes
+        -----
+        Every unresolved entry is resolved, including symbols not used by
+        atom records. Forward references are supported. A source must be
+        defined and resolvable even when its coefficient ``A`` is zero.
+        """
+        for target in symbols:
+            path = []
+            visiting = set()
+            current = target
+            while True:
+                if current not in symbols:
+                    raise SileError(f"Zmatrix: undefined source symbol {current!r}")
+                entry = symbols[current]
+                if entry["value"] is not None:
+                    break
+                if current in visiting:
+                    raise SileError(f"Zmatrix: circular constraint dependency at {current!r}")
+                visiting.add(current)
+                path.append(current)
+                current = entry["source"]
+            for name in reversed(path):
+                entry = symbols[name]
+                value = entry["A"] * symbols[entry["source"]]["value"] + entry["B"]
+                if not np.isfinite(value):
+                    raise SileError(f"Zmatrix: nonfinite constraint result for {name!r}")
+                entry["value"] = value
+
+    @staticmethod
+    def _parse_zmatrix_atoms(
+        fields: list[str],
+        number: Callable[..., int | float | str],
+        row,
+        section: Literal["molecule", "cartesian"],
+    ):
+        """Parse one Zmatrix atom row without resolving coordinate symbols.
+
+        Parameters
+        ----------
+        fields
+            Whitespace-separated tokens from one atom row, with comments
+            removed. Molecule rows require seven fields; Cartesian rows
+            require four. Both permit zero to three trailing movement flags.
+        number
+            Token converter supplied by `_parse_zmatrix`. It accepts
+            ``integer=True`` for integer fields and ``allow_symbol=True``
+            for numeric values or case-sensitive coordinate symbols.
+        row
+            One-based row number in the supplied block, not the FDF file.
+        section
+            Row layout: ``molecule`` includes three reference indices;
+            ``cartesian`` has no reference indices.
+
+        Returns
+        -------
+        atom : dict
+            Record with ``species``, ``references``, ``values``, ``flags``
+            and ``row``. Values remain in input units and symbols remain
+            strings. References form an empty tuple for Cartesian rows.
+            Flags form a three-item tuple: missing flags are ``None``,
+            unreadable flags retain their text, and integers are preserved.
+
+        Raises
+        ------
+        SileError
+            If the row has an invalid field count or a required token fails
+            conversion through `number`.
+
+        Notes
+        -----
+        Missing flags and flags other than zero or one emit a warning, not
+        a fatal error. Species ranges and molecular reference validity are
+        not checked here. No unit conversion or geometry construction occurs.
+        """
+        required = 7 if section == "molecule" else 4
+        if not required <= len(fields) <= required + 3:
+            raise SileError(f"Zmatrix row {row}: invalid {section} row")
+        indices = tuple(number(token, integer=True) for token in fields[:required - 3])
+        values = tuple(
+            number(token, allow_symbol=True)
+            for token in fields[required - 3:required]
+        )
+        flags = [None, None, None]
+        for axis, token in enumerate(fields[required:]):
+            try:
+                flags[axis] = number(token, integer=True)
+            except (SileError, ValueError):
+                flags[axis] = token
+        if any(flag not in (0, 1) for flag in flags):
+            warn(
+                f"Zmatrix row {row}: missing or invalid optimization movement "
+                f"flags {flags!r}; initial coordinates are unaffected."
+            )
+
+        return {
+            "species": indices[0],
+            "references": indices[1:],
+            "values": values,
+            "flags": tuple(flags),
+            "row": row,
+        }
 
     def _r_geometry_fdf(self, *args, **kwargs):
         """Returns Geometry object from the FDF file
